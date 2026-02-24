@@ -1,0 +1,7 @@
+name = "btcfi-oracle"
+main = "src/index.ts"
+compatibility_date = "2024-09-23"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+STACKS_API = "https://api.mainnet.hiro.so"
