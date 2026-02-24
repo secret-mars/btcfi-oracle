@@ -24,6 +24,7 @@ const ZEST_SBTC_ARG = "0x0614f6decc7cfff2a413bd7cd4f53c25ad7fd1899acc0a736274632
 
 function hexToBytes(hex: string): Uint8Array {
   const h = hex.startsWith("0x") ? hex.slice(2) : hex;
+  if (h.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(h)) throw new Error("Invalid hex");
   const bytes = new Uint8Array(h.length / 2);
   for (let i = 0; i < h.length; i += 2) {
     bytes[i / 2] = parseInt(h.substring(i, i + 2), 16);
@@ -37,7 +38,12 @@ function bytesToHex(buf: Uint8Array): string {
 
 interface CVResult { value: any; length: number; }
 
+function assertBounds(buf: Uint8Array, offset: number, need: number) {
+  if (offset + need > buf.length) throw new Error("Buffer underflow");
+}
+
 function parseCV(buf: Uint8Array, offset: number): CVResult {
+  assertBounds(buf, offset, 1);
   const tag = buf[offset];
   switch (tag) {
     case 0x00: return parseIntCV(buf, offset + 1, true);
@@ -56,6 +62,7 @@ function parseCV(buf: Uint8Array, offset: number): CVResult {
 }
 
 function parseIntCV(buf: Uint8Array, offset: number, signed: boolean): CVResult {
+  assertBounds(buf, offset, 16);
   let val = 0n;
   for (let i = 0; i < 16; i++) {
     val = (val << 8n) | BigInt(buf[offset + i]);
@@ -67,25 +74,33 @@ function parseIntCV(buf: Uint8Array, offset: number, signed: boolean): CVResult 
 }
 
 function parsePrincipal(buf: Uint8Array, offset: number): CVResult {
+  assertBounds(buf, offset, 22);
   const version = buf[offset + 1];
   const hash = bytesToHex(buf.slice(offset + 2, offset + 22));
   return { value: `principal:v${version}:${hash}`, length: 22 };
 }
 
 function parseContractPrincipal(buf: Uint8Array, offset: number): CVResult {
+  assertBounds(buf, offset, 23);
   const version = buf[offset + 1];
   const hash = bytesToHex(buf.slice(offset + 2, offset + 22));
   const nameLen = buf[offset + 22];
+  if (nameLen > 128) throw new Error("Contract name too long");
+  assertBounds(buf, offset, 23 + nameLen);
   const name = new TextDecoder().decode(buf.slice(offset + 23, offset + 23 + nameLen));
   return { value: `principal:v${version}:${hash}.${name}`, length: 23 + nameLen };
 }
 
 function parseTuple(buf: Uint8Array, offset: number): CVResult {
+  assertBounds(buf, offset, 5);
   const count = (buf[offset + 1] << 24) | (buf[offset + 2] << 16) | (buf[offset + 3] << 8) | buf[offset + 4];
+  if (count > 1000) throw new Error("Tuple too large");
   let pos = offset + 5;
   const obj: Record<string, any> = {};
   for (let i = 0; i < count; i++) {
+    assertBounds(buf, pos, 1);
     const keyLen = buf[pos]; pos++;
+    assertBounds(buf, pos, keyLen);
     const key = new TextDecoder().decode(buf.slice(pos, pos + keyLen)); pos += keyLen;
     const cv = parseCV(buf, pos);
     obj[key] = cv.value;
@@ -107,6 +122,7 @@ async function callReadOnly(api: string, contractId: string, fn: string, args: s
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ sender: SENDER, arguments: args }),
+    signal: AbortSignal.timeout(10000),
   });
   if (!res.ok) throw new Error(`${fn}: ${res.status} ${await res.text()}`);
   const data = await res.json() as any;
@@ -142,7 +158,7 @@ const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type",
-  "Cache-Control": "public, max-age=60",
+  "Cache-Control": "public, max-age=300",
 };
 
 function json(data: any, status = 200): Response {
@@ -171,7 +187,8 @@ export default {
 
       return json({ error: "Not found. Routes: /, /zest, /health" }, 404);
     } catch (err: any) {
-      return json({ error: err.message, timestamp: ts }, 502);
+      console.error("Oracle error:", err.message);
+      return json({ error: "Failed to fetch oracle data", timestamp: ts }, 502);
     }
   },
 };
