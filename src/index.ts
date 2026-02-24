@@ -14,6 +14,35 @@ interface Env {
   STACKS_API: string;
 }
 
+// --- Fetch timeout ---
+// Abort outbound Stacks API requests after this many milliseconds.
+const FETCH_TIMEOUT_MS = 8000;
+
+// --- In-memory rate limiting ---
+// Simple sliding-window counter per client IP.
+// Limits: RATE_LIMIT_MAX requests per RATE_LIMIT_WINDOW_MS window.
+// Note: in-memory state is per-isolate; across many CF edge nodes each
+// isolate enforces limits independently, which is sufficient to blunt
+// accidental or light abuse without requiring a KV store.
+const RATE_LIMIT_MAX = 30;            // max requests per window
+const RATE_LIMIT_WINDOW_MS = 60_000;  // 1-minute sliding window
+
+interface RateEntry { count: number; windowStart: number; }
+const rateLimitMap = new Map<string, RateEntry>();
+
+function isRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const entry = rateLimitMap.get(ip);
+  if (!entry || now - entry.windowStart >= RATE_LIMIT_WINDOW_MS) {
+    // New window
+    rateLimitMap.set(ip, { count: 1, windowStart: now });
+    return false;
+  }
+  entry.count++;
+  if (entry.count > RATE_LIMIT_MAX) return true;
+  return false;
+}
+
 const SENDER = "SP4DXVEC16FS6QR7RBKGWZYJKTXPC81W49W0ATJE";
 
 // Serialized Clarity contract principal: SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token
@@ -122,7 +151,7 @@ async function callReadOnly(api: string, contractId: string, fn: string, args: s
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ sender: SENDER, arguments: args }),
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`${fn}: ${res.status} ${await res.text()}`);
   const data = await res.json() as any;
@@ -170,6 +199,15 @@ function json(data: any, status = 200): Response {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS });
+
+    // Rate limiting — use CF-provided client IP header, fall back to a sentinel.
+    const clientIp = request.headers.get("CF-Connecting-IP") ?? "unknown";
+    if (isRateLimited(clientIp)) {
+      return json(
+        { error: "Too many requests. Limit: 30 per minute per IP." },
+        429,
+      );
+    }
 
     const path = new URL(request.url).pathname;
     const api = env.STACKS_API;
