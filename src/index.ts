@@ -32,8 +32,18 @@ const rateLimitMap = new Map<string, RateEntry>();
 
 function isRateLimited(ip: string): boolean {
   const now = Date.now();
+
+  // Garbage-collect stale entries to prevent unbounded memory growth.
+  // Any entry whose window has expired will be reset on next access anyway,
+  // so it is safe to delete it now.
+  for (const [key, val] of rateLimitMap) {
+    if (now - val.windowStart >= RATE_LIMIT_WINDOW_MS) {
+      rateLimitMap.delete(key);
+    }
+  }
+
   const entry = rateLimitMap.get(ip);
-  if (!entry || now - entry.windowStart >= RATE_LIMIT_WINDOW_MS) {
+  if (!entry) {
     // New window
     rateLimitMap.set(ip, { count: 1, windowStart: now });
     return false;
